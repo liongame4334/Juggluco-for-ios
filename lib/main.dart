@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'nightscout.dart';
 import 'sibionics_protocol.dart';
 
 void main() => runApp(const MaterialApp(
@@ -91,10 +94,54 @@ class SensorPage extends StatefulWidget {
 class _SensorPageState extends State<SensorPage> {
   final List<String> log = [];
   final macCtl = TextEditingController();
+  final nsUrlCtl = TextEditingController();
+  final nsSecretCtl = TextEditingController();
+  bool nsEnabled = false;
+  int lastUploadedIndex = 0;
   StreamSubscription<List<int>>? dataSub;
   BluetoothCharacteristic? writeChar;
   int lastIndex = 1;
   bool running = false;
+
+  @override
+  void initState() {
+    super.initState();
+    loadPrefs();
+  }
+
+  Future<void> loadPrefs() async {
+    final p = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      nsUrlCtl.text = p.getString('ns_url') ?? '';
+      nsSecretCtl.text = p.getString('ns_secret') ?? '';
+      macCtl.text = p.getString('mac') ?? '';
+      nsEnabled = p.getBool('ns_enabled') ?? false;
+    });
+  }
+
+  Future<void> savePrefs() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('ns_url', nsUrlCtl.text.trim());
+    await p.setString('ns_secret', nsSecretCtl.text);
+    await p.setString('mac', macCtl.text.trim());
+    await p.setBool('ns_enabled', nsEnabled);
+  }
+
+  Future<void> uploadEntries(List<V120Entry> entries) async {
+    if (!nsEnabled) return;
+    final fresh = entries.where((e) => e.index > lastUploadedIndex).toList();
+    if (fresh.isEmpty) return;
+    final err = await NightscoutUploader(nsUrlCtl.text, nsSecretCtl.text).upload(fresh);
+    if (err == null) {
+      for (final e in fresh) {
+        if (e.index > lastUploadedIndex) lastUploadedIndex = e.index;
+      }
+      add('Nightscout: ${fresh.length} kayıt yüklendi');
+    } else {
+      add('Nightscout HATASI: $err');
+    }
+  }
 
   void add(String s) {
     final t = DateTime.now().toIso8601String().substring(11, 19);
@@ -125,6 +172,7 @@ class _SensorPageState extends State<SensorPage> {
 
   Future<void> start() async {
     if (running) return;
+    await savePrefs();
     setState(() => running = true);
     try {
       final mac = parseMac(macCtl.text);
@@ -197,6 +245,7 @@ class _SensorPageState extends State<SensorPage> {
             'trend ${e.trendCode} ${e.isLive ? "CANLI" : "geçmiş"}');
         if (e.index > lastIndex) lastIndex = e.index;
       }
+      uploadEntries(r.entries!);
     } else if (r.unknown != null) {
       add('Bilinmeyen paket (çözülmüş): ${SibionicsProtocol.hex(r.unknown!)}');
     }
@@ -232,6 +281,34 @@ class _SensorPageState extends State<SensorPage> {
               border: OutlineInputBorder(),
             ),
           ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: TextField(
+            controller: nsUrlCtl,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: 'Nightscout adresi (https://...)',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: TextField(
+            controller: nsSecretCtl,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'API_SECRET',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        SwitchListTile(
+          dense: true,
+          title: const Text("Nightscout'a yükle"),
+          value: nsEnabled,
+          onChanged: (v) => setState(() => nsEnabled = v),
         ),
         ElevatedButton(
           onPressed: running ? null : start,
