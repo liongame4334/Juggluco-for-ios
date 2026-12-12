@@ -1,0 +1,252 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+
+import 'sibionics_protocol.dart';
+
+void main() => runApp(const MaterialApp(
+      title: 'Sibionics Test',
+      home: ScanPage(),
+    ));
+
+class ScanPage extends StatefulWidget {
+  const ScanPage({super.key});
+  @override
+  State<ScanPage> createState() => _ScanPageState();
+}
+
+class _ScanPageState extends State<ScanPage> {
+  List<ScanResult> results = [];
+  StreamSubscription<List<ScanResult>>? sub;
+  bool scanning = false;
+
+  @override
+  void initState() {
+    super.initState();
+    sub = FlutterBluePlus.scanResults.listen((r) {
+      final list = r.where((x) => x.device.platformName.isNotEmpty).toList()
+        ..sort((a, b) => b.rssi.compareTo(a.rssi));
+      if (mounted) setState(() => results = list);
+    });
+  }
+
+  Future<void> scan() async {
+    setState(() => scanning = true);
+    await FlutterBluePlus.startScan(timeout: const Duration(seconds: 12));
+    await Future.delayed(const Duration(seconds: 12));
+    if (mounted) setState(() => scanning = false);
+  }
+
+  @override
+  void dispose() {
+    sub?.cancel();
+    FlutterBluePlus.stopScan();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Sensör Ara')),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: ElevatedButton(
+            onPressed: scanning ? null : scan,
+            child: Text(scanning ? 'Taranıyor...' : 'Taramayı Başlat'),
+          ),
+        ),
+        Expanded(
+          child: ListView(
+            children: results
+                .map((r) => ListTile(
+                      title: Text(r.device.platformName),
+                      subtitle: Text('${r.device.remoteId}  |  RSSI ${r.rssi}'),
+                      onTap: () {
+                        FlutterBluePlus.stopScan();
+                        Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => SensorPage(device: r.device)));
+                      },
+                    ))
+                .toList(),
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+class SensorPage extends StatefulWidget {
+  final BluetoothDevice device;
+  const SensorPage({super.key, required this.device});
+  @override
+  State<SensorPage> createState() => _SensorPageState();
+}
+
+class _SensorPageState extends State<SensorPage> {
+  final List<String> log = [];
+  final macCtl = TextEditingController();
+  StreamSubscription<List<int>>? dataSub;
+  BluetoothCharacteristic? writeChar;
+  int lastIndex = 1;
+  bool running = false;
+
+  void add(String s) {
+    final t = DateTime.now().toIso8601String().substring(11, 19);
+    if (mounted) setState(() => log.add('$t $s'));
+  }
+
+  List<int>? parseMac(String text) {
+    final parts = text.trim().split(':');
+    if (parts.length != 6) return null;
+    try {
+      return parts.map((p) => int.parse(p, radix: 16)).toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> send(Uint8List data, String label) async {
+    final c = writeChar;
+    if (c == null) return;
+    add('-> $label  ${SibionicsProtocol.hex(data)}');
+    try {
+      final noResp = c.properties.writeWithoutResponse && !c.properties.write;
+      await c.write(data, withoutResponse: noResp);
+    } catch (e) {
+      add('YAZMA HATASI: $e');
+    }
+  }
+
+  Future<void> start() async {
+    if (running) return;
+    setState(() => running = true);
+    try {
+      final mac = parseMac(macCtl.text);
+      add(mac == null ? 'MAC yok: sıfırlarla denenecek' : 'MAC kullanılıyor: ${macCtl.text}');
+      final key = SibionicsProtocol.deriveSessionKey();
+      if (key == null) {
+        add('HATA: oturum anahtarı üretilemedi');
+        return;
+      }
+      add('Bağlanılıyor...');
+      await widget.device.connect(timeout: const Duration(seconds: 20));
+      add('Bağlandı, servisler aranıyor');
+      final services = await widget.device.discoverServices();
+      BluetoothCharacteristic? notify;
+      for (final s in services) {
+        add('servis ${s.uuid}');
+        if (s.uuid == Guid('ff30')) {
+          for (final c in s.characteristics) {
+            add('  karakteristik ${c.uuid}');
+            if (c.uuid == Guid('ff31')) notify = c;
+            if (c.uuid == Guid('ff32')) writeChar = c;
+          }
+        }
+      }
+      if (notify == null || writeChar == null) {
+        add('HATA: FF30/FF31/FF32 bulunamadı (bu Sibionics sensörü olmayabilir)');
+        return;
+      }
+      await notify.setNotifyValue(true);
+      dataSub = notify.onValueReceived.listen(onData);
+      widget.device.cancelWhenDisconnected(dataSub!);
+      add('Bildirimler açık, kimlik doğrulama gönderiliyor');
+      await send(SibionicsProtocol.buildAuthPacket(mac, key), 'auth');
+    } catch (e) {
+      add('HATA: $e');
+    } finally {
+      if (mounted) setState(() => running = false);
+    }
+  }
+
+  void onData(List<int> raw) {
+    final bytes = Uint8List.fromList(raw);
+    add('<- ${SibionicsProtocol.hex(bytes)}');
+    final r = SibionicsProtocol.parseV120(bytes);
+    if (r.authRequired) {
+      add('Sensör kimlik doğrulama istiyor');
+    } else if (r.checksumError) {
+      add('Checksum hatası');
+    } else if (r.handshake != null) {
+      add('Yanıt: ${r.handshake}');
+      switch (r.handshake!) {
+        case ResponseType.authAccepted:
+          add('*** KİMLİK DOĞRULAMA KABUL EDİLDİ ***');
+          send(SibionicsProtocol.buildActivationPacket(), 'activation');
+          break;
+        case ResponseType.timeSyncNeeded:
+          send(SibionicsProtocol.buildTimeSyncPacket(), 'time-sync');
+          break;
+        case ResponseType.dataRequested:
+          send(SibionicsProtocol.buildDataRequestPacket(lastIndex), 'data-request');
+          break;
+        case ResponseType.streamingReady:
+          add('Akış hazır');
+          break;
+      }
+    } else if (r.entries != null) {
+      for (final e in r.entries!) {
+        add('KAYIT #${e.index}: ${e.rawMmol.toStringAsFixed(1)} mmol/L '
+            '(${e.rawMgdl.toStringAsFixed(0)} mg/dL) sıcaklık ${e.temperatureC}C '
+            'trend ${e.trendCode} ${e.isLive ? "CANLI" : "geçmiş"}');
+        if (e.index > lastIndex) lastIndex = e.index;
+      }
+    } else if (r.unknown != null) {
+      add('Bilinmeyen paket (çözülmüş): ${SibionicsProtocol.hex(r.unknown!)}');
+    }
+  }
+
+  @override
+  void dispose() {
+    dataSub?.cancel();
+    widget.device.disconnect();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.device.platformName),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.copy),
+            tooltip: 'Log kopyala',
+            onPressed: () => Clipboard.setData(ClipboardData(text: log.join('\n'))),
+          ),
+        ],
+      ),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: TextField(
+            controller: macCtl,
+            decoration: const InputDecoration(
+              labelText: 'MAC (isteğe bağlı) AA:BB:CC:DD:EE:FF',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        ElevatedButton(
+          onPressed: running ? null : start,
+          child: const Text('Bağlan ve Doğrula'),
+        ),
+        Expanded(
+          child: ListView.builder(
+            itemCount: log.length,
+            itemBuilder: (_, i) => Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              child: Text(log[i], style: const TextStyle(fontSize: 11, fontFamily: 'Courier')),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+}
