@@ -8,10 +8,11 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'nightscout.dart';
+import 'qr_identity.dart';
 import 'sibionics_protocol.dart';
 
 void main() => runApp(const MaterialApp(
-      title: 'Sibionics Test',
+      title: 'Juggluco4iOS',
       home: ScanPage(),
     ));
 
@@ -25,16 +26,45 @@ class _ScanPageState extends State<ScanPage> {
   List<ScanResult> results = [];
   StreamSubscription<List<ScanResult>>? sub;
   bool scanning = false;
+  final qrCtl = TextEditingController();
+  QrIdentity? identity;
+  String qrMessage = '';
 
   @override
   void initState() {
     super.initState();
+    loadQr();
     sub = FlutterBluePlus.scanResults.listen((r) {
-      final list = r.where((x) => x.device.platformName.isNotEmpty).toList()
-        ..sort((a, b) => b.rssi.compareTo(a.rssi));
+      final list = r.where((x) => x.device.platformName.isNotEmpty).toList();
       if (mounted) setState(() => results = list);
     });
   }
+
+  Future<void> loadQr() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString('qr_raw') ?? '';
+    if (!mounted) return;
+    setState(() {
+      qrCtl.text = raw;
+      identity = QrIdentity.parse(raw);
+      qrMessage = raw.isEmpty ? '' : (identity == null ? 'QR metni tanınmadı' : 'Sensör: ${identity!.shortView}');
+    });
+  }
+
+  Future<void> saveQr() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('qr_raw', qrCtl.text.trim());
+    final id = QrIdentity.parse(qrCtl.text);
+    setState(() {
+      identity = id;
+      qrMessage = qrCtl.text.trim().isEmpty
+          ? ''
+          : (id == null ? 'QR metni tanınmadı' : 'Sensör: ${id.shortView}');
+    });
+  }
+
+  bool isMatch(ScanResult r) =>
+      identity != null && identity!.matchesAdvertisedName(r.device.platformName);
 
   Future<void> scan() async {
     setState(() => scanning = true);
@@ -52,9 +82,32 @@ class _ScanPageState extends State<ScanPage> {
 
   @override
   Widget build(BuildContext context) {
+    final sorted = [...results]..sort((a, b) {
+        final ma = isMatch(a) ? 0 : 1;
+        final mb = isMatch(b) ? 0 : 1;
+        if (ma != mb) return ma.compareTo(mb);
+        return b.rssi.compareTo(a.rssi);
+      });
     return Scaffold(
-      appBar: AppBar(title: const Text('Sensör Ara')),
+      appBar: AppBar(title: const Text('Juggluco4iOS')),
       body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          child: TextField(
+            controller: qrCtl,
+            maxLines: 2,
+            decoration: const InputDecoration(
+              labelText: 'Sensör QR metni (kutudaki QR, kopyala-yapıştır)',
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (_) => saveQr(),
+          ),
+        ),
+        if (qrMessage.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Align(alignment: Alignment.centerLeft, child: Text(qrMessage)),
+          ),
         Padding(
           padding: const EdgeInsets.all(12),
           child: ElevatedButton(
@@ -64,10 +117,13 @@ class _ScanPageState extends State<ScanPage> {
         ),
         Expanded(
           child: ListView(
-            children: results
+            children: sorted
                 .map((r) => ListTile(
+                      leading: Icon(isMatch(r) ? Icons.check_circle : Icons.bluetooth,
+                          color: isMatch(r) ? Colors.green : null),
                       title: Text(r.device.platformName),
-                      subtitle: Text('${r.device.remoteId}  |  RSSI ${r.rssi}'),
+                      subtitle: Text(
+                          '${isMatch(r) ? "QR ile eşleşti  |  " : ""}${r.device.remoteId}  |  RSSI ${r.rssi}'),
                       onTap: () {
                         FlutterBluePlus.stopScan();
                         Navigator.push(
